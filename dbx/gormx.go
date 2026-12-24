@@ -233,6 +233,12 @@ func (t *Trans) Exec(ctx context.Context, fn TransFunc) error {
 	if _, ok := contextx.FromTrans(ctx); ok {
 		return fn(ctx)
 	}
+	// DB 为 nil（[Storage.DataBase].Enable=false 没开库）：直接返回哨兵，
+	// 否则下一步 t.DB.WithContext 会 nil panic。返回可判定的错误而不是 panic，
+	// 让「没开库却调事务」在业务侧能用 errors.Is 拦住。
+	if t == nil || t.DB == nil {
+		return ErrDisabled
+	}
 	// WithContext 必须显式带上：GORM 的 Begin() 用 db.Statement.Context 作为事务 ctx，
 	// 而 root DB 的 Statement.Context 是 context.Background()。漏掉它会让事务失去
 	// deadline / cancel，调用方 contextx.NewTrans(ctx, ...) 拿到的 tx 也不认 ctx，

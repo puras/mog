@@ -146,6 +146,33 @@ func TestTransExec_ReusesExistingTrans(t *testing.T) {
 	}
 }
 
+// 没开库（[Storage.DataBase].Enable=false）时 Trans.DB 为 nil：Exec 必须返回
+// ErrDisabled 而不是 nil panic，也不应调用 fn。
+func TestTransExec_NilDBReturnsErrDisabled(t *testing.T) {
+	tests := []struct {
+		name string
+		tr   *Trans
+	}{
+		{name: "DB 为 nil", tr: &Trans{}},
+		{name: "Trans 为 nil", tr: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			err := tt.tr.Exec(context.Background(), func(context.Context) error {
+				called = true
+				return nil
+			})
+			if !errors.Is(err, ErrDisabled) {
+				t.Fatalf("应返回 ErrDisabled，实际 %v", err)
+			}
+			if called {
+				t.Error("没有事务可开时不应调用 fn")
+			}
+		})
+	}
+}
+
 // —— OrderByParams.ToSQL ——
 
 func TestOrderByParams_ToSQL(t *testing.T) {

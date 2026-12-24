@@ -54,6 +54,8 @@
 
 ### Fixed
 - `dbx`：`InitDB` 的 cleanup 判断写反，连接池从未关闭。
+- `dbx`：`Trans.Exec` 在 `Trans.DB` 为 nil（`Enable=false` 没开库）时返回 `ErrDisabled`，
+  不再 nil panic；`inject` 包补首个测试覆盖 `Enable=false` 的初始化路径。
 - `dbx`：`Trans.Exec` 显式 `WithContext`，事务继承调用方 ctx（deadline / cancel 生效）；
   对应测试改为把 ctx 错误向上抛，让回滚语义可断言。
 - `dbx`：`WhereLike` 改用 `like` 关键字（原先用 `=`），并补充跨方言大小写敏感性说明。
