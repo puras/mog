@@ -2,6 +2,7 @@ package inject
 
 import (
 	"context"
+	"errors"
 
 	"github.com/puras/mog/dbx"
 	"github.com/puras/mog/jwtx"
@@ -21,8 +22,10 @@ func InitInjector(ctx context.Context) (*Injector, func(), error) {
 	var cleanFns []func()
 
 	// 1. 初始化数据库
+	// Enable=false 是合法配置（不开库）：InitInjector 保持旧语义，DB 为 nil；
+	// 需要数据库的调用方自己判 injector.DB == nil。
 	db, dbClean, err := dbx.InitDB(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, dbx.ErrDisabled) {
 		return nil, nil, err
 	}
 	if dbClean != nil {

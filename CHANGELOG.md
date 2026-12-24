@@ -7,11 +7,83 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-24
+
 ### Added
+- `logger` 重写后的新能力：
+  - console + file 双 sink，配置走 `[Logger.Console]` / `[Logger.File]` 子段；
+  - console encoder 支持 `[xxx]` 标签 cyan+bold 染色、配色主题与时间格式；
+  - 文件 sink 支持 MaxSize / MaxBackups / MaxAge / Compress / LocalTime（lumberjack）；
+  - span 上下文（`logger/span.go`），可嵌套并随日志输出层级；
+  - `Logger.Info` 等方法同时接受 slog 风格 key/value 与 `zap.Field`。
+- `dbx.OrderByParams`：标识符白名单 + 方言引号，杜绝 ORDER BY 注入。
 - `dbx.QueryOptions.RawOrderFields`：raw 排序表达式通道，支持 `CASE ... END`、函数调用、
   `NULLS LAST` 等无法用标识符正则描述的排序。raw 片段排在 `OrderFields` 之前，两者合并为
   一次 `ORDER BY`。`Expr` 不做校验（禁止接收 HTTP query 直传值），`Direction` 仍走白名单归一。
 - `dbx.OrderByParams.DroppedFields()`：列出会被 `ToSQL` 静默丢弃的非法项，供调用方告警 / 自查。
+- `dbx.WhereIn[T]` 泛型 helper：空切片直接跳过，避开 MySQL / PG 上 `IN ()` 语法错误。
+- `dbx.GetTableName`：动态获取 model 表名。
+- `dbx.ErrDisabled`：`[Storage.DataBase].Enable = false` 时的哨兵错误，调用方用
+  `errors.Is(err, dbx.ErrDisabled)` 区分「没开库」与真正的开库失败。
+- `middleware.AuthInfo{UserId, Role}` + `Inject(ctx)`：统一承载认证信息，后续扩展字段
+  不影响 `Parse` 签名；配套新增 `contextx.NewRole` / `FromRole`。
+- `config`：新增 `[Logger.Console]`、`[Logger.File]`、`Logger.Sampling` 配置。
+- 补齐测试：`config`、`crud`、`server`、`web`、`logger`、`middleware`、`dbx` 均有新增用例
+  （`crud`、`inject` 此前为零测试）。
+
+### Changed
+- **breaking** `logger` API 重写：`logger.Context(ctx)` 改为 `logger.From(ctx)`，
+  格式化文本改用 `InfoF` / `ErrorF`；`logger.Init()` 不再接收 ctx。
+- **breaking** `config` 的 `[Logger]` 结构变更：移除 `Debug` 字段，新增 `Console` / `File`
+  子段（`File` 由匿名字段改为 `FileConfig` 类型）。
+- **breaking** `middleware.AuthConfig.ParseUser` 改为 `Parse`，返回 `*middleware.AuthInfo`；
+  `Parse` 为 nil 时启动即 panic（不再在请求中途 nil panic 或静默放行）。
+- **breaking** `server.Start` 第三参与 `ServerParam.ParseCurrentUser` 签名改为
+  `func(*gin.Context) (*middleware.AuthInfo, error)`。
+- **breaking** `dbx.InitDB`：`Enable=false` 时从返回 `(nil, nil, nil)` 改为 `(nil, nil, ErrDisabled)`；
+  补文档写明 ctx 当前未使用、清理函数由调用方持有（InitDB 自身不注册）。
+  影响面：把 `err != nil` 当作失败处理的调用方会从「拿到 nil DB」变成报错；
+  `inject.InitInjector` 已显式忽略 `ErrDisabled`，行为不变（DB 为 nil）。
+- **breaking** `dbx` 的 `Where` / `WhereId` / `WhereLike` / `WhereIn` / `NotDeleted` 改为返回
+  `*gorm.DB`，调用方须改写成 `db = dbx.Where(db, ...)`。旧写法仍能编译，但 clone 链
+  （`Session()` 之后或根 DB）上的条件会继续静默丢失。
+- `logger` caller 抓取改为 `Info` 等方法现场抓栈，业务无需再配 `CallerSkip`。
+- `server`：中间件改为全部读取 `config.C.Middleware.*` 配置（此前写死 `Default*Config`，
+  配置段无人消费）；gin 模式跟随 `General.DebugMode`（此前写死 `DebugMode`）。
+- `config`：`[Middleware.Logger]` 请求体 / 响应体阈值默认统一为 1MB（原为 4096 / 1024 两套）。
+
+### Fixed
+- `dbx`：`InitDB` 的 cleanup 判断写反，连接池从未关闭。
+- `dbx`：`Trans.Exec` 显式 `WithContext`，事务继承调用方 ctx（deadline / cancel 生效）；
+  对应测试改为把 ctx 错误向上抛，让回滚语义可断言。
+- `dbx`：`WhereLike` 改用 `like` 关键字（原先用 `=`），并补充跨方言大小写敏感性说明。
+- `dbx`：`OrderByParams` 的标识符白名单会静默丢弃 `CASE ... END` 类表达式。
+  影响面：依赖 `OrderFields` 传表达式的调用方（如 mogo admin 渠道列表的状态分层排序
+  `enabled > auto_disabled > disabled`）会静默失效，结果顺序与预期相反。
+  修法不是放宽白名单（那会重新打开注入面），而是新增 `RawOrderFields` 显式通道，
+  并配 `DroppedFields()` 让丢弃可观测。
+- `dbx`：`Where` 系列在 clone 链上静默丢失条件（gorm 在 `clone > 0` 时返回新实例）。
+- `web`：`ResError` 用 `"%s"` 包住错误消息，避免消息里的 `%` 被 `Sprintf` 损坏成
+  `%!s(MISSING)` 后既污染日志又返回客户端。
+- `middleware`：Auth 放行 CORS 预检 `OPTIONS` 请求，避免预检被 401。
+- `middleware`：Trace 出站回写 header 改用 `ResponseTraceKey`（原先读写都用 `RequestHeaderKey`）。
+- `middleware`：访问日志改用 `c.Next()` 之后的 ctx，补回 `user_id`。
+- `middleware`：`SkippedPathPrefixes` 对 `"/"` 改为精确匹配根路径，不再放行所有路径。
+- `middleware`：日志默认值存在两套且不一致（`DefaultLoggerConfig` 1MB vs `LoggerWithConfig` 4096/1024），
+  统一提为常量 1MB。
+- `logger`：span 移除 `sync.Pool`，消除父 span 悬空指针与数据竞争。
+- `logger`：`CallerSkip <= 0` 时不再抓 caller，消除 zap 的 `failed to get caller` 警告。
+- `logger`：`command/start` 启动时把 `config.C.Logger` 透传给 `logger.InitWithConfig`，
+  `[Logger.File].Enable = true` 此前不生效。
+- `model`：`BaseModel` 的 `created_by` / `updated_by` / `deleted_by` 补 `size:64`。
+- `config`：`CopyBody.MaxContentLen` 的 `default` 标签漏引号，32MB 默认值静默失效。
+
+### Removed
+- `CLAUDE.md` 项目文档。
+
+## [0.1.5] - 2026-02-25
+
+### Added
 - 项目文档（CLAUDE.md）
 
 ### Changed
@@ -20,11 +92,6 @@
 
 ### Fixed
 - 完成默认 CRUD 功能，Model 配合修改
-- `dbx`：`OrderByParams` 的标识符白名单会静默丢弃 `CASE ... END` 类表达式。
-  影响面：依赖 `OrderFields` 传表达式的调用方（如 mogo admin 渠道列表的状态分层排序
-  `enabled > auto_disabled > disabled`）会静默失效，结果顺序与预期相反。
-  修法不是放宽白名单（那会重新打开注入面），而是新增 `RawOrderFields` 显式通道，
-  并配 `DroppedFields()` 让丢弃可观测。
 
 ## [0.1.4] - 2023-09-27
 
@@ -76,7 +143,9 @@
 
 ---
 
-[Unreleased]: https://github.com/puras/mog/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/puras/mog/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/puras/mog/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/puras/mog/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/puras/mog/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/puras/mog/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/puras/mog/compare/v0.1.1...v0.1.2

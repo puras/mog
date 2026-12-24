@@ -3,6 +3,7 @@ package dbx
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,10 +24,22 @@ import (
 	sdmysql "github.com/go-sql-driver/mysql"
 )
 
+// ErrDisabled 表示 [Storage.DataBase].Enable 为 false，InitDB 没有开库。
+//
+// 调用方按需处理：需要数据库的应用 errors.Is(err, ErrDisabled) 后自行报错，
+// 不需要库的应用（纯缓存 / 纯内存）忽略即可。
+var ErrDisabled = errors.New("dbx: [Storage.DataBase].Enable is false")
+
+// InitDB 按 [Storage.DataBase] 打开数据库，返回句柄、清理函数与错误。
+//
+//   - Enable=false：返回 (nil, nil, ErrDisabled)，不报其它错；
+//   - 清理函数：关连接池。mog 不注册、不调用，由调用方自己持有并决定何时执行；
+//   - 失败时清理函数为 nil（没有资源需要关）；
+//   - ctx 当前未使用：连接不随 ctx 取消而关闭。
 func InitDB(ctx context.Context) (*gorm.DB, func(), error) {
 	cfg := config.C.Storage.DataBase
 	if !cfg.Enable {
-		return nil, nil, nil
+		return nil, nil, ErrDisabled
 	}
 	resolver := make([]ResolverConfig, len(cfg.Resolver))
 	for i, v := range cfg.Resolver {

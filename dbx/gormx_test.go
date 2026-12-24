@@ -340,7 +340,7 @@ func TestInitDB_CleanupClosesPool(t *testing.T) {
 	}
 }
 
-// Enable=false 时不应建库，cleanup 也保持 nil。
+// Enable=false 时不建库：返回 ErrDisabled，db 与 cleanup 都为 nil。
 func TestInitDB_Disabled(t *testing.T) {
 	old := config.C.Storage.DataBase
 	defer func() { config.C.Storage.DataBase = old }()
@@ -348,11 +348,11 @@ func TestInitDB_Disabled(t *testing.T) {
 	config.C.Storage.DataBase.Enable = false
 
 	db, cleanup, err := InitDB(context.Background())
-	if err != nil {
-		t.Fatalf("Enable=false 不该报错: %v", err)
+	if !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Enable=false 应返回 ErrDisabled，实际 %v", err)
 	}
 	if db != nil || cleanup != nil {
-		t.Errorf("Enable=false 时应返回 (nil, nil, nil)，实际 db=%v, cleanup 非 nil=%v",
+		t.Errorf("Enable=false 时应返回 (nil, nil, ErrDisabled)，实际 db=%v, cleanup 非 nil=%v",
 			db, cleanup != nil)
 	}
 }
