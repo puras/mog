@@ -3,8 +3,8 @@ package logger
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"runtime"
-	"strings"
 	"sync/atomic"
 
 	"go.uber.org/zap"
@@ -36,20 +36,41 @@ func (c callerFieldValue) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	return nil
 }
 
+// loggerPkgDir 是本包所在目录，用于识别栈帧是否属于 logger 包自身。
+// 不能用路径子串 "/logger/" 判断：业务包（如 internal/logger/）会被误伤。
+var loggerPkgDir = func() string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return ""
+	}
+	return filepath.Dir(file)
+}()
+
+// maxCallerScan 是向上探测栈帧的最大层数。
+const maxCallerScan = 16
+
+// inLoggerPkg 判断栈帧文件是否位于 logger 包目录内。
+func inLoggerPkg(file string) bool {
+	if loggerPkgDir == "" || file == "" {
+		return false
+	}
+	return filepath.Dir(file) == loggerPkgDir
+}
+
 // addCallerField 用 runtime.Caller 抓 caller，封装成 zap.Field。
-// 从给定的 baseSkip 出发向上探测，找到第一个不在 logger 包内的 caller 帧。
-// 这样无论 Logger.Info 上层包了几层都能准确定位业务调用方。
+// 从给定的 baseSkip 出发向上探测，跳过 logger 包自身的帧，
+// 找到第一个业务调用方。这样无论 Logger.Info 上层包了几层都能准确定位。
 func addCallerField(baseSkip int) zapcore.Field {
-	for skip := baseSkip; skip < baseSkip+10; skip++ {
-		_, file, _, ok := runtime.Caller(skip)
+	for skip := baseSkip; skip < baseSkip+maxCallerScan; skip++ {
+		_, file, line, ok := runtime.Caller(skip)
 		if !ok {
 			return zap.Skip()
 		}
 		// 跳过自身：caller file 在 logger 包内就不是业务。
-		if !strings.Contains(file, "/logger/") && !strings.HasSuffix(file, "/logger") {
-			_, file, line, _ := runtime.Caller(skip)
-			return zap.Object(callerFieldKey, callerFieldValue{file: file, line: line})
+		if inLoggerPkg(file) {
+			continue
 		}
+		return zap.Object(callerFieldKey, callerFieldValue{file: file, line: line})
 	}
 	return zap.Skip()
 }
@@ -68,8 +89,11 @@ func extractCaller(fields []zapcore.Field) (zapcore.Field, bool) {
 var globalLogger atomic.Pointer[zap.Logger]
 
 // SetGlobal 仅在测试或 fallback 场景使用。业务应调用 Init。
+// 传 nil 表示清空全局 logger：此前是空操作，测试里的「还原」根本还原不掉。
 func SetGlobal(l *zap.Logger) {
 	if l == nil {
+		globalLogger.Store(nil)
+		zap.ReplaceGlobals(zap.NewNop())
 		return
 	}
 	globalLogger.Store(l)
@@ -89,26 +113,31 @@ func L() *zap.Logger {
 //	log.Info("dispatch ok", "channel", ch.ID, "ms", 12.3)
 //	log.Error("upstream failed", logger.Err(err), "url", url)
 func From(ctx context.Context) *Logger {
-	base := L()
-	if base == nil {
-		base = zap.NewNop()
-	}
 	return &Logger{ctx: ctx, z: loggerFrom(ctx)}
 }
 
-// Skip 调用 business 包时需要主动禁用 caller skip 时使用。
+// Skip 返回一个 caller 探测时额外跳过 n 层的 Logger 副本（不影响原 Logger）。
+//
+// 用于业务在统一封装里打日志时，把 caller 定位到真正的业务调用点。
+// 注意：返回的是副本，原 Logger 不变（与 With 的派生语义保持一致）。
+// 此前这里是就地修改 l.z，既与派生语义相反，并发下还有数据竞争，
+// 且只影响 zap 自身的 caller，对本包的 _log_caller 完全无效。
 func (l *Logger) Skip(n int) *Logger {
-	if l == nil {
+	if l == nil || l.z == nil {
 		return nil
 	}
-	l.z = l.z.WithOptions(zap.AddCallerSkip(n))
-	return l
+	if n <= 0 {
+		return l
+	}
+	return &Logger{ctx: l.ctx, z: l.z, skip: l.skip + n}
 }
 
 // Logger 是 zap.Logger 的轻包装，提供"key, value"风格的便利 API（slog 风格）。
 type Logger struct {
 	ctx context.Context
 	z   *zap.Logger
+	// skip 是 caller 探测时额外跳过的层数，由 Skip 累加。
+	skip int
 }
 
 // S 兼容旧 mog 的 logger.Context(ctx) 调用。
@@ -127,7 +156,7 @@ func (l *Logger) Info(msg string, args ...any) {
 	if l == nil || l.z == nil {
 		return
 	}
-	caller := addCallerField(2) // [addCallerField -> Info -> 业务]
+	caller := addCallerField(2 + l.skip) // [addCallerField -> Info -> 业务]
 	if fields, ok := tryAllFields(args); ok {
 		fields = append([]zapcore.Field{caller}, fields...)
 		l.z.Info(msg, fields...)
@@ -143,7 +172,7 @@ func (l *Logger) Warn(msg string, args ...any) {
 	if l == nil || l.z == nil {
 		return
 	}
-	caller := addCallerField(2)
+	caller := addCallerField(2 + l.skip)
 	if fields, ok := tryAllFields(args); ok {
 		fields = append([]zapcore.Field{caller}, fields...)
 		l.z.Warn(msg, fields...)
@@ -159,7 +188,7 @@ func (l *Logger) Error(msg string, args ...any) {
 	if l == nil || l.z == nil {
 		return
 	}
-	caller := addCallerField(2)
+	caller := addCallerField(2 + l.skip)
 	if fields, ok := tryAllFields(args); ok {
 		fields = append([]zapcore.Field{caller}, fields...)
 		l.z.Error(msg, fields...)
@@ -175,7 +204,7 @@ func (l *Logger) Fatal(msg string, args ...any) {
 	if l == nil || l.z == nil {
 		return
 	}
-	caller := addCallerField(2)
+	caller := addCallerField(2 + l.skip)
 	if fields, ok := tryAllFields(args); ok {
 		fields = append([]zapcore.Field{caller}, fields...)
 		l.z.Fatal(msg, fields...)
@@ -191,7 +220,7 @@ func (l *Logger) Debug(msg string, args ...any) {
 	if l == nil || l.z == nil {
 		return
 	}
-	caller := addCallerField(2)
+	caller := addCallerField(2 + l.skip)
 	if fields, ok := tryAllFields(args); ok {
 		fields = append([]zapcore.Field{caller}, fields...)
 		l.z.Debug(msg, fields...)
@@ -222,10 +251,10 @@ func tryAllFields(args []any) ([]zap.Field, bool) {
 
 // With 派生带附加字段的 Logger（不影响源 logger）。
 func (l *Logger) With(args ...any) *Logger {
-	if l == nil {
+	if l == nil || l.z == nil {
 		return nil
 	}
-	return &Logger{ctx: l.ctx, z: l.z.With(argsToFields(args)...)}
+	return &Logger{ctx: l.ctx, z: l.z.With(argsToFields(args)...), skip: l.skip}
 }
 
 // Err 辅助：把任意 error 转为 zap.Error 字段。
@@ -244,32 +273,34 @@ func (l *Logger) InfoF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Info(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
+	l.z.Info(msg, append([]zap.Field{addCallerField(2 + l.skip)}, fields...)...)
 }
 
 func (l *Logger) DebugF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Debug(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
+	l.z.Debug(msg, append([]zap.Field{addCallerField(2 + l.skip)}, fields...)...)
 }
 
 func (l *Logger) WarnF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Warn(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
+	l.z.Warn(msg, append([]zap.Field{addCallerField(2 + l.skip)}, fields...)...)
 }
 
 func (l *Logger) ErrorF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Error(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
+	l.z.Error(msg, append([]zap.Field{addCallerField(2 + l.skip)}, fields...)...)
 }
 
 // argsToFields 将 key/value 风格的 args 转 zap.Field 列表。
-// 奇数个元素把最后一个当作 value 并以 key="" 形式追加；
+// 参数按 key/value 成对出现：
+//   - key 必须是 string；不是 string 时用它的字面量形式作为 key（不再整对丢弃）；
+//   - 元素个数为奇数时，最后一个被当作 key，value 视为 nil；
 //   - 当 value 是 zap.Field 时直接透传；
 //   - 当 value 是 error 时转 zap.Error（不会因 nil panic）；
 //   - 其余走 anyToField。
@@ -284,7 +315,11 @@ func argsToFields(args []any) []zap.Field {
 			v any
 		)
 		if i+1 < len(args) {
-			k, _ = args[i].(string)
+			if s, ok := args[i].(string); ok {
+				k = s
+			} else {
+				k = fmt.Sprintf("%v", args[i])
+			}
 			v = args[i+1]
 		} else {
 			k = fmt.Sprintf("%v", args[i])

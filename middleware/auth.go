@@ -29,6 +29,8 @@ func (a *AuthInfo) Inject(ctx context.Context) context.Context {
 }
 
 type AuthConfig struct {
+	// AllowedPathPrefixes 非空时，只对这些前缀下的路径做认证；
+	// 其余路径直接放行（不调用 Parse）。空列表 = 所有路径都要认证。
 	AllowedPathPrefixes []string
 	SkippedPathPrefixes []string
 	Skipper             func(*gin.Context) bool
@@ -51,7 +53,16 @@ func AuthWithConfig(config AuthConfig) gin.HandlerFunc {
 			return
 		}
 
-		//if !AllowedPathPrefixes(c, config.AllowedPathPrefixes...) ||
+		// AllowedPathPrefixes 此前被注释掉，等于「配置写了也不生效」的死配置。
+		// 现在真正生效：非空时只对白名单前缀下的路径做认证，
+		// 白名单外的路径直接放行（与 SkippedPathPrefixes 的语义互补）。
+		// 空串项（如 ContextPath 未配置时传入的 ""）视为未设置。
+		if prefixes := nonEmptyPrefixes(config.AllowedPathPrefixes); len(prefixes) > 0 &&
+			!AllowedPathPrefixes(c, prefixes...) {
+			c.Next()
+			return
+		}
+
 		if SkippedPathPrefixes(c, config.SkippedPathPrefixes...) ||
 			(config.Skipper != nil && config.Skipper(c)) {
 			c.Next()

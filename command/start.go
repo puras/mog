@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/puras/mog/config"
 	"github.com/puras/mog/logger"
@@ -101,15 +102,25 @@ func initLoggerFromConfig(c config.Logger) (func(), error) {
 	if err != nil {
 		lvl = zapcore.InfoLevel
 	}
+	consoleLevel, err := parseOptionalLevel(c.Console.Level)
+	if err != nil {
+		return nil, err
+	}
+	fileLevel, err := parseOptionalLevel(c.File.Level)
+	if err != nil {
+		return nil, err
+	}
 	return logger.InitWithConfig(logger.Config{
 		Level:      lvl,
 		CallerSkip: c.CallerSkip,
 		Sampling:   c.Sampling,
+		Stacktrace: c.Stacktrace,
 		Console: logger.ConsoleSink{
 			Enable:     c.Console.Enable,
 			Color:      defaultIfEmpty(c.Console.Color, "auto"),
 			Theme:      defaultIfEmpty(c.Console.Theme, "default"),
 			TimeLayout: defaultIfEmpty(c.Console.TimeLayout, "15:04:05.000"),
+			MinLevel:   consoleLevel,
 		},
 		File: logger.FileSink{
 			Enable:     c.File.Enable,
@@ -119,8 +130,21 @@ func initLoggerFromConfig(c config.Logger) (func(), error) {
 			MaxAge:     c.File.MaxAge,
 			Compress:   c.File.Compress,
 			LocalTime:  c.File.LocalTime,
+			MinLevel:   fileLevel,
 		},
 	})
+}
+
+// parseOptionalLevel 解析可选的 sink 级别；空字符串返回 nil（表示继承全局级别）。
+func parseOptionalLevel(s string) (*zapcore.Level, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	lvl, err := logger.ParseLevel(s)
+	if err != nil {
+		return nil, err
+	}
+	return &lvl, nil
 }
 
 func defaultIfEmpty(v, def string) string {

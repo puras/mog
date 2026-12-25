@@ -108,9 +108,30 @@ func fromSpan(ctx context.Context) *span {
 // LoggerFrom 用于基础设施（middleware/handler）一次性把所有 ctx 字段包装为 zap.Logger。
 // 不建议业务直接使用，业务请用 From(ctx)。
 func loggerFrom(ctx context.Context) *zap.Logger {
+	base := loggerFromNoSpan(ctx)
+	s := fromSpan(ctx)
+	if s == nil {
+		return base
+	}
+	fields := []zap.Field{
+		zap.String("span", s.name),
+		zap.Int32("span_depth", s.depth),
+	}
+	// 根 span 没有 parent，不注入空串，避免 console 输出 span_parent="" 噪音。
+	if p := parentName(s); p != "" {
+		fields = append(fields, zap.String("span_parent", p))
+	}
+	return base.With(fields...)
+}
+
+// loggerFromNoSpan 构造只带 trace_id / user_id / tag 的 logger，不带 span 字段。
+//
+// span 自己结束时要输出 span / span_depth / span_parent 等字段，若再叠上 ctx
+// 里的 span 字段就会出现重复；这里单独拆一个不带 span 的版本给 span.End 用。
+func loggerFromNoSpan(ctx context.Context) *zap.Logger {
 	base := zap.L()
 	if base == nil {
-		return zap.NewNop().Sugar().Desugar()
+		return zap.NewNop()
 	}
 	var fields []zap.Field
 	if v := FromTraceId(ctx); v != "" {
@@ -121,16 +142,6 @@ func loggerFrom(ctx context.Context) *zap.Logger {
 	}
 	if v := FromTag(ctx); v != "" {
 		fields = append(fields, zap.String("tag", v))
-	}
-	if s := fromSpan(ctx); s != nil {
-		fields = append(fields,
-			zap.String("span", s.name),
-			zap.Int32("span_depth", s.depth),
-		)
-		// 根 span 没有 parent，不注入空串，避免 console 输出 span_parent="" 噪音。
-		if p := parentName(s); p != "" {
-			fields = append(fields, zap.String("span_parent", p))
-		}
 	}
 	return base.With(fields...)
 }

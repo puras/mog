@@ -35,12 +35,14 @@ func (w *captureWriter) Reset() {
 }
 
 // installJSONLogger 替换全局 zap logger，测试结束后还原。
+// 还原时恢复成原来的全局 logger（原来可能是 nil），避免把全局状态留给后续用例。
 func installJSONLogger(w *captureWriter, level zapcore.Level) func() {
-	enc := zapcore.NewJSONEncoder(jsonEncoderConfig(0))
+	enc := zapcore.NewJSONEncoder(jsonEncoderConfig(false))
 	core := zapcore.NewCore(enc, zapcore.AddSync(w), level)
 	l := zap.New(core, zap.AddCallerSkip(1), zap.AddStacktrace(zap.ErrorLevel))
+	prev := L()
 	SetGlobal(l)
-	return func() { SetGlobal(nil) }
+	return func() { SetGlobal(prev) }
 }
 
 func TestFrom_AutoInjectCtxFields(t *testing.T) {
@@ -177,7 +179,7 @@ func TestSpan_ErrorPromotesLevel(t *testing.T) {
 
 func TestMultiCore_DisableSink(t *testing.T) {
 	w1, w2 := &captureWriter{}, &captureWriter{}
-	enc := zapcore.NewJSONEncoder(jsonEncoderConfig(0))
+	enc := zapcore.NewJSONEncoder(jsonEncoderConfig(false))
 	c1 := zapcore.NewCore(enc, zapcore.AddSync(w1), zapcore.DebugLevel)
 	c2 := zapcore.NewCore(enc, zapcore.AddSync(w2), zapcore.DebugLevel)
 

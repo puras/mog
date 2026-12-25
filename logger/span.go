@@ -2,6 +2,7 @@ package logger
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,10 +22,14 @@ import (
 //
 // 每次 Start 一次堆分配的代价远小于一次错位的 trace 数据。
 type span struct {
+	// mu 保护 fields / err：Set、Err 可能被业务在其它 goroutine 里调用，
+	// 而 End 会并发读取，缺锁就是数据竞争（slice append 与读尤其危险）。
+	mu      sync.Mutex
 	name    string
 	parent  *span
 	depth   int32
 	start   time.Time
+	ctx     context.Context
 	fields  []zapcore.Field
 	err     error
 	ended   atomic.Bool
@@ -42,6 +47,7 @@ func Start(ctx context.Context, name string) (context.Context, *SpanHandle) {
 	s := &span{
 		name:  name,
 		start: time.Now(),
+		ctx:   ctx,
 	}
 
 	if p := fromSpan(ctx); p != nil {
@@ -70,7 +76,15 @@ func (h *SpanHandle) End() {
 	}
 
 	cost := time.Since(h.s.start)
-	fields := make([]zapcore.Field, 0, len(h.s.fields)+5)
+
+	// 取快照：fields / err 可能正被其它 goroutine 里的 Set / Err 改写。
+	h.s.mu.Lock()
+	snapshot := make([]zapcore.Field, len(h.s.fields))
+	copy(snapshot, h.s.fields)
+	err := h.s.err
+	h.s.mu.Unlock()
+
+	fields := make([]zapcore.Field, 0, len(snapshot)+5)
 	fields = append(fields,
 		zap.String("span", h.s.name),
 		zap.Int32("span_depth", h.s.depth),
@@ -80,18 +94,20 @@ func (h *SpanHandle) End() {
 	if h.s.parent != nil {
 		fields = append(fields, zap.String("span_parent", h.s.parent.name))
 	}
-	if h.s.err != nil {
-		fields = append(fields, zap.Error(h.s.err))
+	if err != nil {
+		fields = append(fields, zap.Error(err))
 	}
-	for _, f := range h.s.fields {
+	for _, f := range snapshot {
 		fields = append(fields, f)
 	}
 
-	base := zap.L()
+	// 用带 ctx 字段的 logger，让 span 结束行也带上 trace_id / user_id / tag；
+	// 但不带 ctx 里的 span 字段（上面已自己输出 span / span_depth）。
+	base := loggerFromNoSpan(h.s.ctx)
 	if base == nil {
 		return
 	}
-	if h.s.err != nil {
+	if err != nil {
 		base.Error(h.s.name, fields...)
 	} else {
 		base.Info(h.s.name, fields...)
@@ -99,19 +115,24 @@ func (h *SpanHandle) End() {
 }
 
 // Set 在 span 上附加 KV。k 必须为常量字符串；v 自动转 zap.Field。
+// 可从任意 goroutine 调用：写入有锁保护。
 func (h *SpanHandle) Set(k string, v any) *SpanHandle {
 	if h == nil || h.s == nil {
 		return h
 	}
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
 	h.s.fields = append(h.s.fields, anyToField(k, v))
 	return h
 }
 
-// Err 标记 span 失败。重复调用不覆盖前值。
+// Err 标记 span 失败。重复调用不覆盖前值。可从任意 goroutine 调用。
 func (h *SpanHandle) Err(err error) *SpanHandle {
 	if h == nil || h.s == nil {
 		return h
 	}
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
 	if err != nil && h.s.err == nil {
 		h.s.err = err
 	}

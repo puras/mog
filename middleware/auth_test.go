@@ -106,6 +106,68 @@ func TestAuthWithConfig_Skipped(t *testing.T) {
 	}
 }
 
+// AllowedPathPrefixes 非空时：白名单内的路径正常认证，
+// 白名单外的路径直接放行且不调用 Parse。
+//
+// 此前该配置项在 AuthWithConfig 里被注释掉，等于配了也不生效（死配置）。
+func TestAuthWithConfig_AllowedPathPrefixes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	called := false
+	r.Use(AuthWithConfig(AuthConfig{
+		AllowedPathPrefixes: []string{"/api"},
+		Parse: func(c *gin.Context) (*AuthInfo, error) {
+			called = true
+			return &AuthInfo{UserId: "u1"}, nil
+		},
+	}))
+	r.GET("/api/x", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+	r.GET("/other", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/x", nil))
+	if w.Code != http.StatusOK {
+		t.Errorf("白名单内路径状态码 = %d, want 200", w.Code)
+	}
+	if !called {
+		t.Error("白名单内路径应调用 Parse")
+	}
+
+	called = false
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/other", nil))
+	if called {
+		t.Error("白名单外路径不应调用 Parse")
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("白名单外路径应直接放行，状态码 = %d, want 200", w.Code)
+	}
+}
+
+// 空字符串前缀（如未配置的 ContextPath）不应被当成「匹配一切」。
+func TestAuthWithConfig_EmptyAllowedPrefixIgnored(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	called := false
+	r.Use(AuthWithConfig(AuthConfig{
+		AllowedPathPrefixes: []string{""},
+		Parse: func(c *gin.Context) (*AuthInfo, error) {
+			called = true
+			return &AuthInfo{}, nil
+		},
+	}))
+	r.GET("/x", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/x", nil))
+	if !called {
+		t.Error("空前缀应视为未设置，路径仍走正常认证")
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("状态码 = %d, want 200", w.Code)
+	}
+}
+
 // CORS 预检请求不携带凭证，必须放行且不调 Parse。
 func TestAuthWithConfig_OptionsBypass(t *testing.T) {
 	gin.SetMode(gin.TestMode)

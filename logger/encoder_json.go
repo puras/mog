@@ -1,18 +1,16 @@
 package logger
 
 import (
-	"os"
-	"path/filepath"
-
 	"go.uber.org/zap/zapcore"
-
-	lumberjack "gopkg.in/natefinch/lumberjack.v2"
 )
 
 // jsonEncoderConfig 返回文件侧 JSON 编码器配置。
-// 通用：保留 caller、stack、ISO8601 时间，便于 ELK / Loki 直接索引。
-func jsonEncoderConfig(skip int) zapcore.EncoderConfig {
-	return zapcore.EncoderConfig{
+// 通用：保留 stack、ISO8601 时间，便于 ELK / Loki 直接索引。
+//
+// withCaller 为 true 时才输出 caller 字段：zap 的 caller 只有在开启
+// WithCaller 后才有值，否则每行 JSON 都会多一个空字段。
+func jsonEncoderConfig(withCaller bool) zapcore.EncoderConfig {
+	cfg := zapcore.EncoderConfig{
 		MessageKey:     "msg",
 		LevelKey:       "level",
 		NameKey:        "logger",
@@ -24,53 +22,10 @@ func jsonEncoderConfig(skip int) zapcore.EncoderConfig {
 		EncodeDuration: zapcore.SecondsDurationEncoder,
 		EncodeCaller:   zapcore.ShortCallerEncoder,
 	}
-}
-
-// newJSONCore 直接返回一个 JSON 编码的 zapcore.Core，方便测试复用。
-func newJSONCore(w zapcore.WriteSyncer, lvl zapcore.Level) zapcore.Core {
-	enc := zapcore.NewJSONEncoder(jsonEncoderConfig(2))
-	return zapcore.NewCore(enc, w, lvl)
-}
-
-// newFileCore 构造 lumberjack 滚动日志 + JSON。
-func newFileCore(sink FileSink, lvl zapcore.Level, callerSkip int) (zapcore.Core, func(), error) {
-	if !sink.Enable || sink.Path == "" {
-		return nil, nil, nil
+	if withCaller {
+		// 用标准的 "caller" 而不是 "_log_caller"：后者是业务字段里注入的
+		// 结构化调用点（console 专用），同名会在 JSON 里产生重复键。
+		cfg.CallerKey = "caller"
 	}
-	if err := os.MkdirAll(filepath.Dir(sink.Path), 0o755); err != nil {
-		return nil, nil, err
-	}
-
-	w := &lumberjack.Logger{
-		Filename:   sink.Path,
-		MaxSize:    sink.MaxSize,
-		MaxBackups: sink.MaxBackups,
-		MaxAge:     sink.MaxAge,
-		Compress:   sink.Compress,
-		LocalTime:  sink.LocalTime,
-	}
-	coreLevel := sink.MinLevel
-	if coreLevel == 0 {
-		coreLevel = lvl
-	}
-	core := zapcore.NewCore(
-		zapcore.NewJSONEncoder(jsonEncoderConfig(callerSkip)),
-		zapcore.AddSync(w),
-		coreLevel,
-	)
-	cleanup := func() { _ = w.Close() }
-	return core, cleanup, nil
+	return cfg
 }
-
-// 静态断言：检查 zapcore.Core 接口使用 OK。
-var _ zapcore.Core = (*nopCore)(nil)
-
-type nopCore struct{}
-
-func (nopCore) Enabled(zapcore.Level) bool        { return false }
-func (nopCore) With([]zapcore.Field) zapcore.Core { return nopCore{} }
-func (nopCore) Check(_ zapcore.Entry, _ *zapcore.CheckedEntry) *zapcore.CheckedEntry {
-	return nil
-}
-func (nopCore) Write(zapcore.Entry, []zapcore.Field) error { return nil }
-func (nopCore) Sync() error                                { return nil }

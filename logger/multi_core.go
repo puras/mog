@@ -10,50 +10,33 @@ import (
 
 // multiCore 把多个 zapcore.Core 合并为单个 Core。
 type multiCore struct {
-	mu       sync.RWMutex
-	cores    []*coreEntry
-	minLevel zapcore.Level // 缓存所有 sink 的最低 level
+	mu    sync.RWMutex
+	cores []*coreEntry
 }
 
 type coreEntry struct {
-	disabled atomic.Bool
+	// disabled 用指针共享：With 派生出的副本与原 core 指向同一开关，
+	// 对原 core 的 DisableSink 能实时作用到派生副本。
+	disabled *atomic.Bool
 	core     zapcore.Core
 }
 
 // Multi 把多个 core 组合为单个 core。空入参返回 nop。
+//
+// 即使只有一个 sink 也返回 multiCore：直接返回裸 core 会让 DisableSink /
+// EnableSink / SinkCount 全部失效（类型断言失败），调用方无法按 sink 开关。
 func Multi(cores ...zapcore.Core) zapcore.Core {
-	if len(cores) == 0 {
-		return zapcore.NewNopCore()
-	}
-	mc := &multiCore{minLevel: zapcore.DebugLevel}
+	mc := &multiCore{}
 	for _, c := range cores {
 		if c == nil {
 			continue
 		}
-		entry := &coreEntry{core: c}
-		if lvl, ok := coreMinLevel(c); ok && lvl > mc.minLevel {
-			mc.minLevel = lvl
-		}
-		mc.cores = append(mc.cores, entry)
+		mc.cores = append(mc.cores, &coreEntry{core: c, disabled: new(atomic.Bool)})
 	}
 	if len(mc.cores) == 0 {
 		return zapcore.NewNopCore()
 	}
-	if len(mc.cores) == 1 {
-		return mc.cores[0].core
-	}
 	return mc
-}
-
-// coreMinLevel 尝试取 core 的最低 level；private，仅本文件使用。
-func coreMinLevel(c zapcore.Core) (zapcore.Level, bool) {
-	type levelEnabler interface {
-		LevelEnabler() zapcore.Level
-	}
-	if l, ok := c.(levelEnabler); ok {
-		return l.LevelEnabler(), true
-	}
-	return zapcore.DebugLevel, false
 }
 
 // Enabled 实现 zapcore.LevelEnabler。
@@ -80,12 +63,11 @@ func (m *multiCore) With(fields []zapcore.Field) zapcore.Core {
 
 	cloned := make([]*coreEntry, len(sinks))
 	for i, e := range sinks {
-		cloned[i] = &coreEntry{core: e.core.With(fields)}
+		// 共享 disabled 指针：派生后被关掉的 sink 不会复活，
+		// 原 core 上开关也能实时反映到派生副本。
+		cloned[i] = &coreEntry{core: e.core.With(fields), disabled: e.disabled}
 	}
-	return &multiCore{
-		cores:    cloned,
-		minLevel: m.minLevel,
-	}
+	return &multiCore{cores: cloned}
 }
 
 // Check 把 entry 派发给所有启用且 level 满足的 core。

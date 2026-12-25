@@ -30,6 +30,11 @@
 - `config`：新增 `[Logger.Console]`、`[Logger.File]`、`Logger.Sampling` 配置。
 - 补齐测试：`config`、`crud`、`server`、`web`、`logger`、`middleware`、`dbx` 均有新增用例
   （`crud`、`inject` 此前为零测试）。
+- `logger`：堆栈开关可配置。新增 `logger.Config.Stacktrace` 与 `[Logger.Stacktrace]`，
+  取值 `none` / `error` / `warn` / `info` / `debug`（别名 `all`），空值等价于 `error`。
+- `logger`：sink 级级别可覆盖全局级别。`[Logger.Console.Level]` / `[Logger.File.Level]`
+  为空时继承 `[Logger].Level`。
+- `logger`：`Logger.Skip(n)` 真正生效（caller 额外跳过 n 层），用于统一封装里定位业务调用点。
 
 ### Changed
 - **breaking** `logger` API 重写：`logger.Context(ctx)` 改为 `logger.From(ctx)`，
@@ -51,6 +56,12 @@
 - `server`：中间件改为全部读取 `config.C.Middleware.*` 配置（此前写死 `Default*Config`，
   配置段无人消费）；gin 模式跟随 `General.DebugMode`（此前写死 `DebugMode`）。
 - `config`：`[Middleware.Logger]` 请求体 / 响应体阈值默认统一为 1MB（原为 4096 / 1024 两套）。
+- **breaking** `logger.ConsoleSink.MinLevel` / `logger.FileSink.MinLevel` 由 `zapcore.Level`
+  改为 `*zapcore.Level`（nil = 继承全局 level）。原因：`zapcore.Level` 的零值恰好是
+  `InfoLevel`，用值无法区分「显式要求 Debug」与「未设置」，此前两种情况行为相同。
+- `logger.Logger.Skip` 由「就地修改自身」改为「返回派生副本」，与 `With` 的派生语义一致，
+  消除并发下的数据竞争。
+- `logger.Sampling` 现在是「每秒同 msg 最多打印 N 条」（此前 thereafter=N，实际是每 N 条放 1 条）。
 
 ### Fixed
 - `dbx`：`InitDB` 的 cleanup 判断写反，连接池从未关闭。
@@ -85,6 +96,42 @@
   `[Logger.File].Enable = true` 此前不生效。
 - `model`：`BaseModel` 的 `created_by` / `updated_by` / `deleted_by` 补 `size:64`。
 - `config`：`CopyBody.MaxContentLen` 的 `default` 标签漏引号，32MB 默认值静默失效。
+- `logger`：span 的 `Set` / `Err` / `End` 并发数据竞争（`fields` 与 `err` 无锁保护，
+  且 `End` 边读边被写），现改为互斥量保护 + 快照读取。
+- `logger`：span 结束日志改用带 ctx 字段的 logger（此前直接用 `zap.L()`，
+  结束那一行缺 `trace_id` / `user_id` / `tag`，链路信息断掉）。
+- `logger`：重复调用 `InitWithConfig` 不再泄漏上一轮的 lumberjack 文件句柄；
+  返回的 cleanup 幂等，且先 flush 再关文件（此前顺序相反，flush 写向已关闭文件）。
+- `logger`：cleanup 后全局 logger 仍指向已关闭的 sink；现在在全局 logger 确实是本轮
+  安装的那个时才清空。
+- `logger`：`Multi` 只有一个 sink 时仍返回 `multiCore`。此前直接返回裸 core，
+  导致 `DisableSink` / `EnableSink` / `SinkCount` 全部失效。
+- `logger`：`multiCore.With` 派生的 core 继承 `disabled` 状态，并与原 core 共享同一个开关
+  （此前派生副本丢失 disabled，被关掉的 sink 会复活）。
+- `logger`：console encoder 渲染 `error` 时前缀重复（`error=error=xxx`），
+  `duration` 因载荷位置判断错误渲染成空值，`float32` 渲染成 `null`，
+  `zap.Skip()` 字段被当成 kv 打印。
+- `logger`：caller 帧匹配改用「目录比较」，此前用路径子串 `/logger/`，业务包名含 logger
+  会被误判为框架帧而丢失调用点。
+- `logger`：`argsToFields` 遇到非字符串 key 时会把它静默变成空字符串 key（值还在、键丢了），
+  现改为用该值的字面量作为 key；奇数个参数时最后一个的语义改为 key（此前注释与实现不符）。
+- `logger`：`SetGlobal(nil)` 现在真正清空全局 logger（此前是空操作，测试里的「还原」
+  还原不掉）。
+- `logger`：非法配置（level / console color / theme / stacktrace）现在启动即报错，
+  不再静默按默认值跑。
+- `logger`：JSON encoder 补上 caller 字段（此前 `CallerKey` 未设置，文件侧日志一直缺调用点位置），
+  且仅在开启 `WithCaller` 时输出。
+- `logger`：caller 输出保留「目录/文件名」两段（此前只剩文件名）。
+- `logger`：删除死代码——未被引用的 `newJSONCore` / `newFileCore` / `nopCore`，
+  以及 `multiCore` 里从未被读取的 `minLevel` 与 `coreMinLevel`。
+- `logger`：console 的 `bright` 主题此前与 `default` 完全相同（配置项形同虚设）。
+- `logger`：console encoder 的 `writeMessage` 注释与实现不符（注释说正文灰化，实际未灰化），
+  已按实现修正注释。
+- `middleware`：`AuthConfig.AllowedPathPrefixes` 此前在实现里被注释掉，配置写了也不生效；
+  现在真正生效（非空时只对这些前缀下的路径做认证，其余路径直接放行且不调用 `Parse`），
+  空串前缀视为未设置。
+- `server`：仅在 `General.ContextPath` 非空时才下发 `AllowedPathPrefixes`
+  （此前下发的空串会匹配所有路径）。
 
 ### Removed
 - `CLAUDE.md` 项目文档。

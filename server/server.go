@@ -98,11 +98,16 @@ func startHTTPServer(ctx context.Context, registryRoutes func(ctx context.Contex
 		MaxOutputRequestBodyLen:  config.C.Middleware.Logger.MaxOutputRequestBodyLen,
 		MaxOutputResponseBodyLen: config.C.Middleware.Logger.MaxOutputResponseBodyLen,
 	}))
-	e.Use(middleware.AuthWithConfig(middleware.AuthConfig{
-		AllowedPathPrefixes: []string{config.C.General.ContextPath},
+	// Auth：AllowedPathPrefixes 只在 ContextPath 非空时下发；
+	// 空值会被当成「匹配空前缀」而放行全部请求。
+	authCfg := middleware.AuthConfig{
 		SkippedPathPrefixes: config.C.Middleware.Auth.SkippedPathPrefixes,
 		Parse:               parseCurrentUser,
-	}))
+	}
+	if contextPath := config.C.General.ContextPath; contextPath != "" {
+		authCfg.AllowedPathPrefixes = []string{contextPath}
+	}
+	e.Use(middleware.AuthWithConfig(authCfg))
 
 	e.GET("/health", func(c *gin.Context) {
 		web.ResOk(c)

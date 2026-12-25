@@ -18,8 +18,11 @@ type ConsoleSink struct {
 	Theme string
 	// TimeLayout 默认 "15:04:05.000"。
 	TimeLayout string
-	// MinLevel 小于该 level 的条目不在此处输出（继承全局 level 时保持 zap.Level(0)）。
-	MinLevel zapcore.Level
+	// MinLevel 控制台专用最低 level；nil 表示继承 Config.Level。
+	//
+	// 用指针而不是值，是因为 zapcore.Level 的零值恰好是 InfoLevel，
+	// 用值无法表达「显式要求 Debug」与「未设置」的区别。
+	MinLevel *zapcore.Level
 }
 
 // FileSink 文件输出配置。
@@ -38,8 +41,8 @@ type FileSink struct {
 	Compress bool
 	// LocalTime 滚动文件名是否带本地时间（默认 UTC）。
 	LocalTime bool
-	// MinLevel 文件专用 level。
-	MinLevel zapcore.Level
+	// MinLevel 文件专用最低 level；nil 表示继承 Config.Level。
+	MinLevel *zapcore.Level
 }
 
 // Config Init 用的全量配置。
@@ -50,6 +53,9 @@ type Config struct {
 	CallerSkip int
 	// Sampling 每秒同 msg 最多打印条数；0 关闭。
 	Sampling int
+	// Stacktrace 堆栈开关，取值 none / error / warn / info / debug（别名 all）。
+	// 空字符串等价于 error（保持历史行为）。none 表示完全不采集堆栈。
+	Stacktrace string
 
 	Console ConsoleSink
 	File    FileSink

@@ -114,7 +114,9 @@ func NewConsoleEncoder(theme, timeLayout string) zapcore.Encoder {
 // Clone 实现 zapcore.Encoder。
 func (e *ConsoleEncoder) Clone() zapcore.Encoder {
 	clone := &ConsoleEncoder{
-		pool:       buffer.NewPool(),
+		// buffer.Pool 内部是指针，拷贝安全：克隆体共用同一个池，
+		// 避免每次 Clone 都新建一个池（写入路径上的额外分配）。
+		pool:       e.pool,
 		theme:      e.theme,
 		timeLayout: e.timeLayout,
 	}
@@ -146,6 +148,9 @@ func (e *ConsoleEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) 
 	switch e.theme {
 	case "minimal":
 		buf.AppendString(levelStr)
+	case "bright":
+		// bright：级别加粗，扫一眼就能看到关键行。
+		buf.AppendString(color(padRight(levelStr, 5), ansiBold+levelColor(ent.Level)))
 	default:
 		buf.AppendString(color(padRight(levelStr, 5), levelColor(ent.Level)))
 	}
@@ -178,6 +183,10 @@ func (e *ConsoleEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) 
 	}
 
 	for _, f := range fields {
+		// Skip 类型的字段（如 zap.Skip()）本就不该出现在日志里。
+		if f.Type == zapcore.SkipType {
+			continue
+		}
 		if isFrameKey(f.Key) {
 			continue
 		}
@@ -315,15 +324,15 @@ func isFrameKey(key string) bool {
 
 // writeMessage 把 msg 写到 buf；开启颜色时：
 //   - 连续匹配 msg 开头的 [...] 标签用 cyan+bold（强提示）；
-//   - 剩余正文用 dim grey（不抢戏）。
+//   - 剩余正文不染色，用终端默认色。
 //   - 关闭颜色时按原文输出。
 //
 // 例子：
 //
 //	msg = "[downstream] 请求 (claude-code → MoGo)"
-//	输出 = "\x1b[1;36m[downstream]\x1b[0m \x1b[90m请求 (...)\x1b[0m"
+//	输出 = "\x1b[1;36m[downstream]\x1b[0m 请求 (claude-code → MoGo)"
 //
-// 这让业务前缀一眼可见，同时 msg 主体仍比 INFO/CYAN tag 浅一档。
+// 这让业务前缀一眼可见，同时 msg 主体不灰化，保留可读性。
 func writeMessage(buf *buffer.Buffer, msg string) {
 	if !useColor() {
 		buf.AppendString(msg)
@@ -368,6 +377,16 @@ func writeIndent(buf *buffer.Buffer, depth int32) {
 	buf.AppendString("└─ ")
 }
 
+// writeKV 渲染一个 key=value。
+//
+// 各 FieldType 的载荷位置不一样，处理错了就会输出空值或重复前缀：
+//   - StringType  → f.String
+//   - 整数类型     → f.Integer
+//   - Float64Type → f.Integer 里是 float64 的位模式
+//   - Float32Type → f.Integer 里是 float32 的位模式
+//   - DurationType→ f.Integer 里是纳秒数（f.Interface 为 nil）
+//   - ErrorType   → f.Interface
+//   - TimeType    → f.Interface
 func writeKV(buf *buffer.Buffer, f zapcore.Field) {
 	buf.AppendString(f.Key)
 	buf.AppendByte('=')
@@ -380,6 +399,8 @@ func writeKV(buf *buffer.Buffer, f zapcore.Field) {
 		buf.AppendString(color(strconv.FormatUint(uint64(f.Integer), 10), ansiYellow))
 	case zapcore.Float64Type:
 		buf.AppendString(color(floatStringFromBits(f.Integer), ansiYellow))
+	case zapcore.Float32Type:
+		buf.AppendString(color(float32StringFromBits(f.Integer), ansiYellow))
 	case zapcore.BoolType:
 		val := "false"
 		if f.Integer == 1 {
@@ -387,12 +408,20 @@ func writeKV(buf *buffer.Buffer, f zapcore.Field) {
 		}
 		buf.AppendString(color(val, ansiCyan))
 	case zapcore.ErrorType:
+		// key= 前缀已经写过了，此前再输出 "error=" 会变成 "key=error=xxx"。
 		if err, ok := f.Interface.(error); ok && err != nil {
-			buf.AppendString(color("error="+err.Error(), ansiRed))
+			buf.AppendString(color(err.Error(), ansiRed))
+		} else {
+			buf.AppendString(color("<nil>", ansiRed))
 		}
 	case zapcore.DurationType:
-		if d, ok := f.Interface.(time.Duration); ok {
-			buf.AppendString(color(d.String(), ansiYellow))
+		// zap.Duration 把纳秒数放在 f.Integer，f.Interface 是 nil。
+		buf.AppendString(color(time.Duration(f.Integer).String(), ansiYellow))
+	case zapcore.TimeType:
+		if t, ok := f.Interface.(time.Time); ok {
+			buf.AppendString(color(t.Format(time.RFC3339), ansiCyan))
+		} else {
+			buf.AppendString(color("<nil>", ansiCyan))
 		}
 	default:
 		if b, err := json.Marshal(anyFromField(f)); err == nil {
@@ -424,17 +453,25 @@ func padRight(s string, w int) string {
 	return s + strings.Repeat(" ", w-len(s))
 }
 
-// trimCallerPath 取出 caller 文件的末两段路径。
+// trimCallerPath 取出 caller 文件的末两段路径（目录/文件名）。
+// 例：/home/x/proj/mog/middleware/logger.go → middleware/logger.go:42
 func trimCallerPath(file string, line int) string {
-	idx := strings.LastIndex(file, "/")
-	if idx >= 0 {
-		file = file[idx+1:]
-		if idx2 := strings.LastIndex(file, "/"); idx2 >= 0 {
-			// 保留包名 + 文件
-			file = file[idx2+1:]
+	if file == "" {
+		return ""
+	}
+	base := file
+	dir := ""
+	if i := strings.LastIndex(file, "/"); i >= 0 {
+		dir = file[:i]
+		base = file[i+1:]
+		if j := strings.LastIndex(dir, "/"); j >= 0 {
+			dir = dir[j+1:]
 		}
 	}
-	return fmt.Sprintf("%s:%d", file, line)
+	if dir != "" {
+		base = dir + "/" + base
+	}
+	return fmt.Sprintf("%s:%d", base, line)
 }
 
 func floatStringFromBits(bits int64) string {
@@ -448,6 +485,17 @@ func floatStringFromBits(bits int64) string {
 	return fmt.Sprintf("%g", f)
 }
 
+func float32StringFromBits(bits int64) string {
+	f := math.Float32frombits(uint32(bits))
+	if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+		return fmt.Sprintf("%f", f)
+	}
+	if f == float32(int64(f)) {
+		return fmt.Sprintf("%d", int64(f))
+	}
+	return fmt.Sprintf("%g", f)
+}
+
 func anyFromField(f zapcore.Field) any {
 	if f.Interface != nil {
 		return f.Interface
@@ -455,14 +503,18 @@ func anyFromField(f zapcore.Field) any {
 	switch f.Type {
 	case zapcore.StringType:
 		return f.String
-	case zapcore.Int64Type:
+	case zapcore.Int64Type, zapcore.Int32Type, zapcore.Int16Type, zapcore.Int8Type:
 		return f.Integer
-	case zapcore.Uint64Type:
+	case zapcore.Uint64Type, zapcore.Uint32Type, zapcore.Uint16Type, zapcore.Uint8Type, zapcore.UintptrType:
 		return uint64(f.Integer)
+	case zapcore.Float64Type:
+		return math.Float64frombits(uint64(f.Integer))
+	case zapcore.Float32Type:
+		return math.Float32frombits(uint32(f.Integer))
 	case zapcore.BoolType:
 		return f.Integer == 1
-	case zapcore.ErrorType:
-		return f.Interface
+	case zapcore.DurationType:
+		return time.Duration(f.Integer)
 	}
 	return nil
 }

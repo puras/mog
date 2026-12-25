@@ -95,6 +95,10 @@ type Logger struct {
 	Level      string // debug/info/warn/error/dpanic/panic/fatal
 	CallerSkip int
 
+	// Stacktrace 堆栈开关：none/error/warn/info/debug（别名 all）。
+	// 空字符串等价于 error（历史行为：只对 error 及以上采集堆栈）。
+	Stacktrace string
+
 	// Sampling 每秒同 msg 最多打印多少条；0 关闭（防爆）。
 	Sampling int
 
@@ -108,6 +112,8 @@ type ConsoleConfig struct {
 	Color      string // auto | on | off
 	Theme      string // default | minimal | bright
 	TimeLayout string // 默认 "15:04:05.000"
+	// Level 控制台专用级别（debug/info/...）；空 = 继承 Logger.Level。
+	Level string
 }
 
 // FileConfig 文件 sink 配置。
@@ -119,6 +125,8 @@ type FileConfig struct {
 	MaxAge     int // days
 	Compress   bool
 	LocalTime  bool
+	// Level 文件专用级别（debug/info/...）；空 = 继承 Logger.Level。
+	Level string
 }
 
 type Middleware struct {

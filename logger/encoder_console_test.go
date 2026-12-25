@@ -114,6 +114,7 @@ func TestConsoleEncoder_MessagePlainWhenColorOff(t *testing.T) {
 
 func TestConsoleEncoder_ColorOnForLevel(t *testing.T) {
 	setColorMode("on")
+	defer setColorMode("auto")
 
 	enc := NewConsoleEncoder("default", "15:04:05.000")
 	buf, err := enc.EncodeEntry(
@@ -250,9 +251,8 @@ func TestConsoleCore_FromCtxFieldsRendered(t *testing.T) {
 		zapcore.AddSync(w),
 		zapcore.DebugLevel,
 	)
-	if prev := L(); prev != nil {
-		defer SetGlobal(prev)
-	}
+	prev := L()
+	defer SetGlobal(prev)
 	SetGlobal(zap.New(core))
 
 	ctx := NewTraceId(context.Background(), "trace-console")

@@ -23,6 +23,8 @@ func SkippedPathPrefixes(c *gin.Context, prefixes ...string) bool {
 	return false
 }
 
+// AllowedPathPrefixes 判断路径是否命中任一前缀。
+// 空列表 = 不限制（全部命中）。
 func AllowedPathPrefixes(c *gin.Context, prefixes ...string) bool {
 	if len(prefixes) == 0 {
 		return true
@@ -35,6 +37,18 @@ func AllowedPathPrefixes(c *gin.Context, prefixes ...string) bool {
 		}
 	}
 	return false
+}
+
+// nonEmptyPrefixes 过滤掉空字符串项。
+// 配置里未填的项（如空的 ContextPath）不应被当成「匹配空前缀」而放行一切。
+func nonEmptyPrefixes(prefixes []string) []string {
+	out := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func Empty() gin.HandlerFunc {
