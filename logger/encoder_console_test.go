@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -172,11 +173,104 @@ func TestConsoleEncoder_FrameKeysSuppressed(t *testing.T) {
 	}
 	defer buf.Free()
 	out := buf.String()
-	if strings.Contains(out, "trace_id=") {
-		t.Fatalf("trace_id should be hidden by console encoder, got %q", out)
+	// 只有已被单独渲染的字段（span 名 / 缩进 / caller）才抑制；
+	// trace_id 这类关联信息必须输出，否则 console 端无法关联链路。
+	if strings.Contains(out, "span=") || strings.Contains(out, "span_depth=") {
+		t.Fatalf("span / span_depth 不应作为 kv 输出，got %q", out)
+	}
+	if !strings.Contains(out, "trace_id=tx") {
+		t.Fatalf("trace_id 应输出到 console，got %q", out)
 	}
 	if !strings.Contains(out, "extra=v") {
 		t.Fatalf("extra=v should be present, got %q", out)
+	}
+}
+
+// With() 附加字段必须渲染：zap 的 ioCore.With 走 f.AddTo(clone.enc)，
+// 不经过 EncodeEntry 的 fields 参数。
+//
+// 修复前 ConsoleEncoder 的 ObjectEncoder 方法全是 no-op，导致
+// logger.From(ctx) 的 trace_id / user_id / tag / span 与 Logger.With(...) 的
+// 字段在 console 端全部丢失（JSON 端正常，两端不一致）。
+func TestConsoleEncoder_WithFieldsRendered(t *testing.T) {
+	setColorMode("off")
+	defer setColorMode("auto")
+
+	enc := NewConsoleEncoder("default", "15:04:05.000")
+	withEnc := enc.Clone()
+	for _, f := range []zapcore.Field{
+		zap.String("trace_id", "tx-1"),
+		zap.String("user_id", "u-9"),
+		zap.String("tag", TagKeyRequest),
+		zap.String("span", "root"),
+		zap.Int32("span_depth", 0),
+	} {
+		f.AddTo(withEnc)
+	}
+
+	buf, err := withEnc.EncodeEntry(
+		zapcore.Entry{Level: zapcore.InfoLevel, Message: "hello"},
+		[]zapcore.Field{zap.String("extra", "v")},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Free()
+	out := buf.String()
+
+	for _, want := range []string{"trace_id=tx-1", "user_id=u-9", "tag=request", "extra=v", "root"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("console 输出缺少 %q: %q", want, out)
+		}
+	}
+	if strings.Contains(out, "span=") || strings.Contains(out, "span_depth=") {
+		t.Errorf("span / span_depth 应被单独渲染，不应作为 kv 输出: %q", out)
+	}
+
+	// Clone 必须把已攒的 With 字段一并拷走（zap 在 Check 路径会 Clone encoder）。
+	cloned := withEnc.Clone()
+	buf2, err := cloned.EncodeEntry(zapcore.Entry{Level: zapcore.InfoLevel, Message: "cloned"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf2.Free()
+	if got := buf2.String(); !strings.Contains(got, "trace_id=tx-1") {
+		t.Errorf("Clone 后丢失 With 字段: %q", got)
+	}
+}
+
+// 端到端：From(ctx) 的 ctx 字段在 console 端可见（ioCore.With → ObjectEncoder）。
+func TestConsoleCore_FromCtxFieldsRendered(t *testing.T) {
+	setColorMode("off")
+	defer setColorMode("auto")
+
+	w := &captureWriter{}
+	core := zapcore.NewCore(
+		NewConsoleEncoder("default", "15:04:05.000"),
+		zapcore.AddSync(w),
+		zapcore.DebugLevel,
+	)
+	if prev := L(); prev != nil {
+		defer SetGlobal(prev)
+	}
+	SetGlobal(zap.New(core))
+
+	ctx := NewTraceId(context.Background(), "trace-console")
+	ctx = NewUserId(ctx, "user-console")
+	ctx = NewTag(ctx, TagKeyRequest)
+	From(ctx).InfoF("[HTTP]", zap.String("path", "/api/v1/x"))
+
+	out := w.String()
+	for _, want := range []string{
+		"trace_id=trace-console",
+		"user_id=user-console",
+		"tag=request",
+		"path=/api/v1/x",
+		"[HTTP]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("console 访问日志缺少 %q: %q", want, out)
+		}
 	}
 }
 

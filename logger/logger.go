@@ -237,32 +237,35 @@ func Err(err error) zap.Field {
 // InfoF 等同 Info(msg, fields...) —— 给持有 []zap.Field 的调用点使用。
 // 老代码最常见的写法就是 logger.Context(ctx).Info(msg, fields...)，
 // 保留这组方法可避免大量手工展开。
+//
+// 与 Info 一样注入 caller field：[addCallerField -> InfoF -> 业务]，
+// 否则访问日志 / recovery / ginx 错误日志这些主要出口都会缺调用点位置。
 func (l *Logger) InfoF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Info(msg, fields...)
+	l.z.Info(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
 }
 
 func (l *Logger) DebugF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Debug(msg, fields...)
+	l.z.Debug(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
 }
 
 func (l *Logger) WarnF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Warn(msg, fields...)
+	l.z.Warn(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
 }
 
 func (l *Logger) ErrorF(msg string, fields ...zap.Field) {
 	if l == nil || l.z == nil {
 		return
 	}
-	l.z.Error(msg, fields...)
+	l.z.Error(msg, append([]zap.Field{addCallerField(2)}, fields...)...)
 }
 
 // argsToFields 将 key/value 风格的 args 转 zap.Field 列表。

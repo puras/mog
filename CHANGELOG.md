@@ -74,6 +74,12 @@
 - `middleware`：日志默认值存在两套且不一致（`DefaultLoggerConfig` 1MB vs `LoggerWithConfig` 4096/1024），
   统一提为常量 1MB。
 - `logger`：span 移除 `sync.Pool`，消除父 span 悬空指针与数据竞争。
+- `logger`：`ConsoleEncoder` 的 `ObjectEncoder` 方法全部是 no-op，而 zap 的 `ioCore.With`
+  走 `f.AddTo(clone.enc)`，导致 `logger.From(ctx)` 的 `trace_id` / `user_id` / `tag` / `span`
+  与 `Logger.With(...)` 字段在 console 端全部丢失（JSON 端正常，两端不一致）；
+  同时 `isFrameKey` 把 `trace_id` / `user_id` / `tag` / `cost_ms` 等当帧字段抑制，一并改正。
+- `logger`：`InfoF` / `DebugF` / `WarnF` / `ErrorF` 不注入 caller，而访问日志、recovery、
+  ginx 错误日志这些主要出口都走它们；默认配置下（`CallerSkip=0`）这些日志拿不到调用点位置。
 - `logger`：`CallerSkip <= 0` 时不再抓 caller，消除 zap 的 `failed to get caller` 警告。
 - `logger`：`command/start` 启动时把 `config.C.Logger` 透传给 `logger.InitWithConfig`，
   `[Logger.File].Enable = true` 此前不生效。

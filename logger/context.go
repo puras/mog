@@ -126,8 +126,11 @@ func loggerFrom(ctx context.Context) *zap.Logger {
 		fields = append(fields,
 			zap.String("span", s.name),
 			zap.Int32("span_depth", s.depth),
-			zap.String("span_parent", parentName(s)),
 		)
+		// 根 span 没有 parent，不注入空串，避免 console 输出 span_parent="" 噪音。
+		if p := parentName(s); p != "" {
+			fields = append(fields, zap.String("span_parent", p))
+		}
 	}
 	return base.With(fields...)
 }

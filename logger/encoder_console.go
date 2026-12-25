@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap"
 	"go.uber.org/zap/buffer"
 	"go.uber.org/zap/zapcore"
 )
@@ -89,6 +90,10 @@ type ConsoleEncoder struct {
 	pool       buffer.Pool
 	theme      string
 	timeLayout string
+	// fields 是 With() 附加的字段（trace_id / user_id / tag / span 等）。
+	// zap 的 ioCore.With 走 f.AddTo(clone.enc)，不会经过 EncodeEntry 的
+	// fields 参数，所以必须在这里攒下来，在 EncodeEntry 里合并输出。
+	fields []zapcore.Field
 }
 
 // NewConsoleEncoder 构造控制台编码器。
@@ -108,17 +113,30 @@ func NewConsoleEncoder(theme, timeLayout string) zapcore.Encoder {
 
 // Clone 实现 zapcore.Encoder。
 func (e *ConsoleEncoder) Clone() zapcore.Encoder {
-	return &ConsoleEncoder{
+	clone := &ConsoleEncoder{
 		pool:       buffer.NewPool(),
 		theme:      e.theme,
 		timeLayout: e.timeLayout,
 	}
+	if len(e.fields) > 0 {
+		clone.fields = make([]zapcore.Field, len(e.fields))
+		copy(clone.fields, e.fields)
+	}
+	return clone
 }
 
 // EncodeEntry 实现 zapcore.Encoder。
 //
 // 输出顺序：time | level | indent span | msg-or-span | kvs | caller
 func (e *ConsoleEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
+	// With() 附加字段在前、本次调用字段在后，与 zap 内置 encoder 的顺序一致。
+	if len(e.fields) > 0 {
+		merged := make([]zapcore.Field, 0, len(e.fields)+len(fields))
+		merged = append(merged, e.fields...)
+		merged = append(merged, fields...)
+		fields = merged
+	}
+
 	buf := e.pool.Get()
 
 	buf.AppendString(ent.Time.Format(e.timeLayout))
@@ -138,7 +156,7 @@ func (e *ConsoleEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) 
 	for _, f := range fields {
 		switch f.Key {
 		case "span_depth":
-			if f.Type == zapcore.Int32Type {
+			if f.Type == zapcore.Int32Type || f.Type == zapcore.Int64Type {
 				depth = int32(f.Integer)
 			}
 		case "span":
@@ -194,44 +212,102 @@ func (e *ConsoleEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) 
 	return buf, nil
 }
 
-// ===== ObjectEncoder 接口实现（保留给 *zap.Field.Set 链式 API 使用） =====
-// console encoder 主要工作在 EncodeEntry 上；这里把 Field 调用"吃掉"避免空指针。
+// ===== ObjectEncoder 接口实现 =====
+//
+// 这些方法不能是 no-op：zap 的 ioCore.With 通过 f.AddTo(clone.enc) 注入附加字段，
+// 若把它们吃掉，logger.From(ctx) 的 trace_id / user_id / tag / span 与
+// Logger.With(...) 的字段在 console 端会全部丢失（JSON 端正常，两端不一致）。
+// 统一做法是把字段攒进 e.fields，由 EncodeEntry 合并渲染。
 
 func (e *ConsoleEncoder) AddArray(key string, marshaler zapcore.ArrayMarshaler) error {
-	// 暂未用到，预留接口
+	e.fields = append(e.fields, zap.Array(key, marshaler))
 	return nil
 }
-func (e *ConsoleEncoder) AddObject(key string, marshaler zapcore.ObjectMarshaler) error { return nil }
-func (e *ConsoleEncoder) OpenNamespace(key string)                                      {}
-func (e *ConsoleEncoder) AddBinary(key string, value []byte)                            {}
-func (e *ConsoleEncoder) AddByteString(key string, value []byte)                        {}
-func (e *ConsoleEncoder) AddBool(key string, value bool)                                {}
-func (e *ConsoleEncoder) AddComplex128(key string, value complex128)                    {}
-func (e *ConsoleEncoder) AddComplex64(key string, value complex64)                      {}
-func (e *ConsoleEncoder) AddDuration(key string, value time.Duration)                   {}
-func (e *ConsoleEncoder) AddFloat64(key string, value float64)                          {}
-func (e *ConsoleEncoder) AddFloat32(key string, value float32)                          {}
-func (e *ConsoleEncoder) AddInt(key string, value int)                                  {}
-func (e *ConsoleEncoder) AddInt64(key string, value int64)                              {}
-func (e *ConsoleEncoder) AddInt32(key string, value int32)                              {}
-func (e *ConsoleEncoder) AddInt16(key string, value int16)                              {}
-func (e *ConsoleEncoder) AddInt8(key string, value int8)                                {}
-func (e *ConsoleEncoder) AddString(key, value string)                                   {}
-func (e *ConsoleEncoder) AddTime(key string, value time.Time)                           {}
-func (e *ConsoleEncoder) AddUint(key string, value uint)                                {}
-func (e *ConsoleEncoder) AddUint64(key string, value uint64)                            {}
-func (e *ConsoleEncoder) AddUint32(key string, value uint32)                            {}
-func (e *ConsoleEncoder) AddUint16(key string, value uint16)                            {}
-func (e *ConsoleEncoder) AddUint8(key string, value uint8)                              {}
-func (e *ConsoleEncoder) AddUintptr(key string, value uintptr)                          {}
-func (e *ConsoleEncoder) AddReflected(key string, value interface{}) error              { return nil }
+
+func (e *ConsoleEncoder) AddObject(key string, marshaler zapcore.ObjectMarshaler) error {
+	e.fields = append(e.fields, zap.Object(key, marshaler))
+	return nil
+}
+
+// OpenNamespace 在 console 端不展开命名空间，字段仍按原 key 输出。
+func (e *ConsoleEncoder) OpenNamespace(key string) {}
+
+func (e *ConsoleEncoder) AddBinary(key string, value []byte) {
+	e.fields = append(e.fields, zap.Binary(key, value))
+}
+func (e *ConsoleEncoder) AddByteString(key string, value []byte) {
+	e.fields = append(e.fields, zap.ByteString(key, value))
+}
+func (e *ConsoleEncoder) AddBool(key string, value bool) {
+	e.fields = append(e.fields, zap.Bool(key, value))
+}
+func (e *ConsoleEncoder) AddComplex128(key string, value complex128) {
+	e.fields = append(e.fields, zap.Complex128(key, value))
+}
+func (e *ConsoleEncoder) AddComplex64(key string, value complex64) {
+	e.fields = append(e.fields, zap.Complex64(key, value))
+}
+func (e *ConsoleEncoder) AddDuration(key string, value time.Duration) {
+	e.fields = append(e.fields, zap.Duration(key, value))
+}
+func (e *ConsoleEncoder) AddFloat64(key string, value float64) {
+	e.fields = append(e.fields, zap.Float64(key, value))
+}
+func (e *ConsoleEncoder) AddFloat32(key string, value float32) {
+	e.fields = append(e.fields, zap.Float32(key, value))
+}
+func (e *ConsoleEncoder) AddInt(key string, value int) {
+	e.fields = append(e.fields, zap.Int(key, value))
+}
+func (e *ConsoleEncoder) AddInt64(key string, value int64) {
+	e.fields = append(e.fields, zap.Int64(key, value))
+}
+func (e *ConsoleEncoder) AddInt32(key string, value int32) {
+	e.fields = append(e.fields, zap.Int32(key, value))
+}
+func (e *ConsoleEncoder) AddInt16(key string, value int16) {
+	e.fields = append(e.fields, zap.Int16(key, value))
+}
+func (e *ConsoleEncoder) AddInt8(key string, value int8) {
+	e.fields = append(e.fields, zap.Int8(key, value))
+}
+func (e *ConsoleEncoder) AddString(key, value string) {
+	e.fields = append(e.fields, zap.String(key, value))
+}
+func (e *ConsoleEncoder) AddTime(key string, value time.Time) {
+	e.fields = append(e.fields, zap.Time(key, value))
+}
+func (e *ConsoleEncoder) AddUint(key string, value uint) {
+	e.fields = append(e.fields, zap.Uint(key, value))
+}
+func (e *ConsoleEncoder) AddUint64(key string, value uint64) {
+	e.fields = append(e.fields, zap.Uint64(key, value))
+}
+func (e *ConsoleEncoder) AddUint32(key string, value uint32) {
+	e.fields = append(e.fields, zap.Uint32(key, value))
+}
+func (e *ConsoleEncoder) AddUint16(key string, value uint16) {
+	e.fields = append(e.fields, zap.Uint16(key, value))
+}
+func (e *ConsoleEncoder) AddUint8(key string, value uint8) {
+	e.fields = append(e.fields, zap.Uint8(key, value))
+}
+func (e *ConsoleEncoder) AddUintptr(key string, value uintptr) {
+	e.fields = append(e.fields, zap.Uintptr(key, value))
+}
+func (e *ConsoleEncoder) AddReflected(key string, value interface{}) error {
+	e.fields = append(e.fields, zap.Any(key, value))
+	return nil
+}
 
 // ===== helper =====
 
+// isFrameKey 判断字段是否已被 EncodeEntry 单独渲染过（span 名 / 缩进 / caller），
+// 命中则不再作为 kv 重复输出。其余字段（trace_id / user_id / tag / span_parent /
+// span_children / cost_ms 等）都应正常输出——它们正是排查问题需要的关联信息。
 func isFrameKey(key string) bool {
 	switch key {
-	case "span", "span_depth", "span_parent", "span_cost_ms", "span_children",
-		"trace_id", "user_id", "tag", "cost_ms", callerFieldKey:
+	case "span", "span_depth", callerFieldKey:
 		return true
 	}
 	return false

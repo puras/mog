@@ -78,6 +78,48 @@ func TestFrom_AutoInjectCtxFields(t *testing.T) {
 	}
 }
 
+// InfoF / DebugF / WarnF / ErrorF 必须和 Info 一样注入 caller。
+//
+// 框架的主要日志出口都走 F 系列：访问日志（middleware/logger.go）、
+// recovery（middleware/recover.go）、ginx 错误日志（web/ginx.go）。
+// 修复前它们不注入 caller，默认配置下（CallerSkip=0，不开 zap 的 WithCaller）
+// 这些日志完全拿不到调用点位置。
+func TestLoggerF_InjectCaller(t *testing.T) {
+	w := &captureWriter{}
+	defer installJSONLogger(w, zapcore.DebugLevel)()
+
+	ctx := NewTraceId(context.Background(), "trace-f")
+	From(ctx).InfoF("via InfoF", zap.String("k", "v"))
+	From(ctx).DebugF("via DebugF")
+	From(ctx).WarnF("via WarnF")
+	From(ctx).ErrorF("via ErrorF", zap.String("k", "v"))
+
+	lines := strings.Split(strings.TrimSpace(w.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("want 4 lines, got %d: %s", len(lines), w.String())
+	}
+	for _, line := range lines {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("invalid json: %s", line)
+		}
+		caller, ok := m[callerFieldKey].(map[string]any)
+		if !ok {
+			t.Fatalf("%v 缺少 caller field: %+v", m["msg"], m)
+		}
+		file, _ := caller["file"].(string)
+		if file == "" {
+			t.Errorf("%v 的 caller.file 为空: %+v", m["msg"], caller)
+		}
+		if strings.Contains(file, "/logger/") {
+			t.Errorf("%v 的 caller 应指向业务帧，got %v", m["msg"], caller)
+		}
+		if ln, _ := caller["line"].(float64); ln <= 0 {
+			t.Errorf("%v 的 caller.line 异常: %+v", m["msg"], caller)
+		}
+	}
+}
+
 func TestSpan_NestFieldsAndParent(t *testing.T) {
 	w := &captureWriter{}
 	defer installJSONLogger(w, zapcore.DebugLevel)()
